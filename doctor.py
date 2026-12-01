@@ -85,7 +85,7 @@ def main() -> int:
         else:
             say("OK", f"microphone: {cfg.audio.device_name!r} (currently device {idx})")
     else:
-        say("WARN", "no microphone saved; the Windows default input is used")
+        say("WARN", "no microphone saved; the system default input is used")
 
     if args.mic:
         rec = AudioRecorder(sample_rate=cfg.audio.sample_rate, channels=cfg.audio.channels,

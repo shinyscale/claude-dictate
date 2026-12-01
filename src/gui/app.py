@@ -70,6 +70,7 @@ class ClaudeDictateGUI(ctk.CTk):
         # State
         self.is_recording = False
         self.is_refining = False
+        self._auto_refine_pending = False
         self.current_style = "clean"
         self.hotkey_listener: Optional[HotkeyListener] = None
         self.clear_hotkey_listener: Optional[SimpleHotkeyListener] = None
@@ -223,7 +224,6 @@ class ClaudeDictateGUI(ctk.CTk):
         self.app.on_recording_start = self._on_recording_start
         self.app.on_recording_stop = self._on_recording_stop
         self.app.on_transcription_complete = self._on_transcription_complete
-        self.app.on_refinement_complete = self._on_refinement_complete
         self.app.on_status_update = self._on_status_update
 
     def _create_layout(self) -> None:
@@ -453,6 +453,7 @@ class ClaudeDictateGUI(ctk.CTk):
             "Technical": "technical",
             "Casual": "casual",
             "PRD Format": "prd",
+            "Light Markdown": "markdown",
             "Markdown": "bullets",
             "JSON Test Case": "json_prd",
         }
@@ -492,6 +493,15 @@ class ClaudeDictateGUI(ctk.CTk):
             command=self._refine_text
         )
         self.refine_btn.pack(fill="x", padx=20, pady=(8, 4))
+
+        self.auto_refine = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            parent,
+            text="Auto-refine after dictation",
+            variable=self.auto_refine,
+            command=self._request_auto_refine,
+            font=FONTS["body"],
+        ).pack(anchor="w", padx=20, pady=(4, 6))
 
         # Live model status: colored dot for load state, plus resident size
         # when LM Studio reports one. Polled so JIT loads/evictions show up.
@@ -692,9 +702,7 @@ class ClaudeDictateGUI(ctk.CTk):
                 self.after(0, lambda: self.status.set_status("Transcribing...", THEME["warning"]))
                 result = self.app.stop_recording()
                 self.after(0, lambda: self.progress_bar.set_progress(1.0, "Done"))
-                if result:
-                    self.after(0, lambda: self.status.set_status("Ready", THEME["success"]))
-                else:
+                if not result:
                     self.after(0, lambda: self.status.set_status("No audio captured", THEME["warning"]))
                     # Show empty result in overlay when no audio captured
                     if self.overlay:
@@ -728,7 +736,13 @@ class ClaudeDictateGUI(ctk.CTk):
         if self.overlay:
             self.overlay.update_audio_level(level)
 
-    def _refine_text(self) -> None:
+    def _request_auto_refine(self) -> None:
+        self._auto_refine_pending = self.auto_refine.get()
+        if self._auto_refine_pending and not self.is_refining:
+            self._auto_refine_pending = False
+            self._refine_text(automatic=True)
+
+    def _refine_text(self, *, automatic: bool = False) -> None:
         """Refine transcribed text with LLM."""
         if self.is_refining:
             return
@@ -754,22 +768,46 @@ class ClaudeDictateGUI(ctk.CTk):
         self.progress_bar.show()
         self.progress_bar.set_progress(0.2, f"Refining with {style} style...")
 
+        app = self.app
+        previous_draft = self.refined_editor.get_text()
+
         def refine():
-            print(f"[DEBUG] refine thread: Calling app.refine_text()")
-            result = self.app.refine_text(text, style)
-            print(f"[DEBUG] refine thread: app.refine_text returned: {type(result)}, len={len(result) if result else 0}")
-            self.after(0, self._on_refine_complete)
+            try:
+                result = app.refine_text(text, style)
+            except Exception as exc:
+                print(f"[GUI] Refinement failed: {exc}")
+                result = ""
+            self.after(0, lambda: self._on_refine_complete(
+                text, previous_draft, result, automatic
+            ))
 
         threading.Thread(target=refine, daemon=True).start()
 
-    def _on_refine_complete(self) -> None:
+    def _on_refine_complete(
+        self, source: str, previous_draft: str, result: str, automatic: bool
+    ) -> None:
         """Called when refinement is complete - hide animations."""
         self.is_refining = False
         self.refine_spinner.stop()
         self.refine_spinner.pack_forget()
         self.refine_btn.configure(state="normal", text="✨ Refine with LLM")
         self.progress_bar.set_progress(1.0, "Done")
-        self.after(500, self.progress_bar.hide)
+        self.progress_bar.hide()
+
+        if (source == self.raw_editor.get_text()
+                and previous_draft == self.refined_editor.get_text()):
+            if result and result.strip():
+                self.refined_editor.set_text(result)
+                if automatic:
+                    self.status.set_status("Refined draft ready", THEME["success"])
+                else:
+                    self.app.copy_to_clipboard(result)
+                    self.status.set_status("Refined & copied to clipboard", THEME["success"])
+            else:
+                self.status.set_status("Refinement unavailable", THEME["warning"])
+
+        if self._auto_refine_pending:
+            self._request_auto_refine()
 
     def _copy_to_clipboard(self) -> None:
         """Copy refined or raw text to clipboard."""
@@ -926,37 +964,27 @@ class ClaudeDictateGUI(ctk.CTk):
     def _on_transcription_complete(self, text: str) -> None:
         """Called when transcription is complete. Appends to existing text and auto-copies."""
         def append():
+            if not text or not text.strip():
+                return
             current = self.raw_editor.get_text().strip()
             if current:
                 self.raw_editor.set_text(current + " " + text)
             else:
                 self.raw_editor.set_text(text)
-            # Auto-copy transcription to clipboard
-            if text and text.strip():
-                self.app.copy_to_clipboard(text)
-                print("[GUI] Transcription auto-copied to clipboard")
-            # Show result in floating overlay
+            self.app.copy_to_clipboard(text)
             if self.overlay:
-                self.overlay.show_result(text if text else "")
+                self.overlay.show_result(text)
+            if self.auto_refine.get():
+                self._request_auto_refine()
         self.after(0, append)
-
-    def _on_refinement_complete(self, text: str) -> None:
-        """Called when refinement is complete. Auto-copies to clipboard (FR-007)."""
-        print(f"[DEBUG] _on_refinement_complete callback fired, text_len={len(text) if text else 0}")
-
-        def update_and_copy():
-            self.refined_editor.set_text(text)
-            # FR-007: Automatically copy refined text to clipboard
-            if text and text.strip():
-                self.app.copy_to_clipboard(text)
-                self.status.set_status("Refined & copied to clipboard", THEME["success"])
-                print("[GUI] Refined text automatically copied to clipboard")
-
-        self.after(0, update_and_copy)
 
     def _on_status_update(self, status: str) -> None:
         """Called when status updates."""
-        self.after(0, lambda: self.status.set_status(status))
+        def update():
+            if status != "Ready" or not self.is_refining:
+                self.status.set_status(status)
+
+        self.after(0, update)
 
     def _on_focus_out(self, event) -> None:
         """FR-012: Handle click-away behavior when window loses focus.

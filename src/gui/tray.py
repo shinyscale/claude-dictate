@@ -3,6 +3,7 @@ System tray integration for Claude Dictate
 Provides minimize-to-tray functionality with context menu.
 """
 
+import sys
 import threading
 from typing import Callable, Optional
 import io
@@ -21,6 +22,23 @@ try:
 except ImportError as e:
     TRAY_ERROR = str(e)
     print(f"[Tray] Import failed: {TRAY_ERROR}")
+
+
+def _darwin_nsapplication():
+    """The Tk root (created before this runs) already owns the process's
+    one NSApplication on a Mac. pystray's own AppKit code is only safe on
+    the main thread -- running it on a background thread, as this file
+    used to for every platform, is what crashed the Mac build outright
+    (a "trace trap" the moment the tray icon started). Handing pystray
+    that same NSApplication instance and calling run_detached() lets it
+    attach the status item to Tk's run loop instead of starting its own
+    on a thread. Returns None if pyobjc's AppKit isn't importable, so the
+    caller can fall back to the old (Windows/Linux-only) threaded path."""
+    try:
+        from AppKit import NSApplication
+        return NSApplication.sharedApplication()
+    except ImportError:
+        return None
 
 
 def is_tray_available() -> bool:
@@ -91,7 +109,7 @@ class SystemTray:
             on_show: Callback when "Show" is clicked
             on_settings: Callback when "Settings" is clicked
             on_exit: Callback when "Exit" is clicked
-            paste_mode_getter: Returns "raw" or "refined"; when provided,
+            paste_mode_getter: Returns "raw", "refined", or "both"; when provided,
                 the menu grows a radio pair for switching paste modes
             on_paste_mode_change: Called with the newly selected mode
             autostart_getter / on_autostart_toggle: when both are provided,
@@ -137,6 +155,12 @@ class SystemTray:
                     "Refine, then paste",
                     lambda icon, item: self._set_paste_mode("refined"),
                     checked=lambda item: self.paste_mode_getter() == "refined",
+                    radio=True,
+                ),
+                pystray.MenuItem(
+                    "Paste raw and refined",
+                    lambda icon, item: self._set_paste_mode("both"),
+                    checked=lambda item: self.paste_mode_getter() == "both",
                     radio=True,
                 ),
                 pystray.Menu.SEPARATOR,
@@ -214,18 +238,33 @@ class SystemTray:
             image = create_tray_icon()
             menu = self._create_menu()
 
+            icon_kwargs = {}
+            darwin_nsapp = None
+            if sys.platform == "darwin":
+                darwin_nsapp = _darwin_nsapplication()
+                if darwin_nsapp is not None:
+                    icon_kwargs["darwin_nsapplication"] = darwin_nsapp
+
             self.icon = pystray.Icon(
                 name="claude-dictate",
                 icon=image,
                 title="Claude Dictate",
-                menu=menu
+                menu=menu,
+                **icon_kwargs,
             )
 
-            # Run in background thread with setup callback
             self._running = True
             self._ready = threading.Event()
-            self._thread = threading.Thread(target=self._run, daemon=True)
-            self._thread.start()
+
+            if sys.platform == "darwin" and darwin_nsapp is not None:
+                # Must be called from the main thread, and must not start
+                # its own run loop -- Tk's mainloop (started right after
+                # this returns) already drives the one this process gets.
+                self.icon.run_detached(setup=self._on_setup)
+            else:
+                # Run in background thread with setup callback
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
 
             # Wait for tray to be ready (up to 2 seconds)
             if self._ready.wait(timeout=2.0):

@@ -5,10 +5,27 @@ Handles loading, saving, and validating configuration.
 
 import json
 import os
+import sys
 from pathlib import Path
 from dataclasses import dataclass, field, fields, asdict
 from typing import Dict, List, Optional
 import shutil
+
+
+def _default_hotkey() -> str:
+    # Option+Command holds no letter key, so it clashes with no built-in Mac
+    # shortcut and leaves the Fn/Globe Dictation key alone.
+    return "alt+cmd" if sys.platform == "darwin" else "ctrl+shift"
+
+
+def _default_paste_key() -> str:
+    return "cmd+v" if sys.platform == "darwin" else "ctrl+v"
+
+
+def _default_terminal_paste_key() -> str:
+    # Terminal.app and iTerm paste with Cmd+V same as everything else on a
+    # Mac, unlike Windows terminals, which treat Ctrl+V as a literal byte.
+    return "cmd+v" if sys.platform == "darwin" else "ctrl+shift+v"
 
 
 # Terms Whisper has no reason to know but that show up constantly in this
@@ -71,7 +88,7 @@ DEFAULT_CONFIG = {
     "chunk_size": 1024,
     "audio_device_index": None,
     "audio_device_name": None,
-    "hotkey": "ctrl+shift",
+    "hotkey": _default_hotkey(),
     "clear_hotkey": "ctrl+alt+x",
     "ollama_url": "http://127.0.0.1:11434",
     "lm_studio_url": "http://127.0.0.1:1234/v1",
@@ -84,8 +101,8 @@ DEFAULT_CONFIG = {
     "paste_mode": "raw",
     "verify_window": True,
     "continuation_join": True,
-    "paste_key": "ctrl+v",
-    "terminal_paste_key": "ctrl+shift+v",
+    "paste_key": _default_paste_key(),
+    "terminal_paste_key": _default_terminal_paste_key(),
     "terminal_windows": list(DEFAULT_TERMINAL_WINDOWS),
     "minimize_to_tray": False,
     "audio_cues": False,
@@ -153,7 +170,7 @@ class LLMConfig:
 @dataclass
 class HotkeyConfig:
     """Hotkey configuration."""
-    record_hotkey: str = "ctrl+shift"
+    record_hotkey: str = field(default_factory=_default_hotkey)
     clear_hotkey: str = "ctrl+alt+x"
 
 
@@ -165,7 +182,7 @@ class OutputConfig:
     # Daemon paste behavior. "raw" pastes the transcription as-is (whisper
     # output is already punctuated and clean); "refined" runs the LLM pass
     # first. Raw is the default: it's instant and can't hallucinate.
-    paste_mode: str = "raw"  # raw | refined
+    paste_mode: str = "raw"  # raw | refined | both
     # Only auto-paste if the window focused when the hotkey was released is
     # still focused when processing finishes; otherwise leave on clipboard.
     verify_window: bool = True
@@ -177,8 +194,8 @@ class OutputConfig:
     # Keystroke used to paste. Terminal emulators treat Ctrl+V as a literal
     # control byte, so windows matching terminal_windows (class or title
     # substring) get terminal_paste_key instead.
-    paste_key: str = "ctrl+v"
-    terminal_paste_key: str = "ctrl+shift+v"
+    paste_key: str = field(default_factory=_default_paste_key)
+    terminal_paste_key: str = field(default_factory=_default_terminal_paste_key)
     terminal_windows: List[str] = field(
         default_factory=lambda: list(DEFAULT_TERMINAL_WINDOWS))
 
@@ -353,7 +370,7 @@ class AppConfig:
                     system_prompt=data.get("system_prompt", ""),
                 ),
                 hotkey=HotkeyConfig(
-                    record_hotkey=data.get("hotkey", "ctrl+shift"),
+                    record_hotkey=data.get("hotkey", _default_hotkey()),
                     clear_hotkey=data.get("clear_hotkey", "ctrl+alt+x"),
                 ),
                 output=OutputConfig(
@@ -361,8 +378,9 @@ class AppConfig:
                     paste_mode=data.get("paste_mode", "raw"),
                     verify_window=data.get("verify_window", True),
                     continuation_join=data.get("continuation_join", True),
-                    paste_key=data.get("paste_key", "ctrl+v"),
-                    terminal_paste_key=data.get("terminal_paste_key", "ctrl+shift+v"),
+                    paste_key=data.get("paste_key", _default_paste_key()),
+                    terminal_paste_key=data.get(
+                        "terminal_paste_key", _default_terminal_paste_key()),
                     terminal_windows=data.get(
                         "terminal_windows", list(DEFAULT_TERMINAL_WINDOWS)),
                 ),

@@ -1,16 +1,32 @@
 """
 Audio recording module for Claude Dictate
 Handles audio recording with push-to-talk functionality.
+
+Windows (and the f235 dev/test checkout) record through pyaudio
+(PortAudio). The Mac has no ready pyaudio wheel and no brew/compiler to
+build one, so it records through sounddevice instead -- same PortAudio
+underneath, bundled in the wheel, no build tools needed. Both paths feed
+the rest of the pipeline the same raw 16-bit PCM bytes.
 """
 
+import struct
+import sys
 import wave
 import tempfile
 import threading
+from array import array
 from typing import Optional, Callable, List
 
-import pyaudio
-
 from .devices import match_device
+
+_IS_DARWIN = sys.platform == "darwin"
+
+if _IS_DARWIN:
+    import sounddevice
+    pyaudio = None
+else:
+    import pyaudio
+    sounddevice = None
 
 
 class AudioRecorder:
@@ -50,8 +66,8 @@ class AudioRecorder:
         self.last_seconds = 0.0
         self.last_peak = 0.0
 
-        self.audio: Optional[pyaudio.PyAudio] = None
-        self.stream: Optional[pyaudio.Stream] = None
+        self.audio = None  # pyaudio.PyAudio instance; unused on the Mac
+        self.stream = None
         self.frames: List[bytes] = []
         self.is_recording = False
         self.record_thread: Optional[threading.Thread] = None
@@ -64,6 +80,17 @@ class AudioRecorder:
         Returns:
             List of dicts with 'index', 'name', and 'channels' for each device.
         """
+        if _IS_DARWIN:
+            devices = []
+            for i, info in enumerate(sounddevice.query_devices()):
+                if info.get("max_input_channels", 0) > 0:
+                    devices.append({
+                        "index": i,
+                        "name": info.get("name", f"Device {i}"),
+                        "channels": info.get("max_input_channels", 1),
+                    })
+            return devices
+
         devices = []
         audio = pyaudio.PyAudio()
         try:
@@ -108,54 +135,73 @@ class AudioRecorder:
             return
 
         device_index = self._resolve_device()
-
         self.frames = []
         self.is_recording = True
 
-        # Create fresh PyAudio instance for each recording session
-        if self.audio is None:
-            self.audio = pyaudio.PyAudio()
-
         try:
-            self.stream = self.audio.open(
-                format=pyaudio.paInt16,
-                channels=self.channels,
-                rate=self.sample_rate,
-                input=True,
-                input_device_index=device_index,
-                frames_per_buffer=self.chunk_size
-            )
+            if _IS_DARWIN:
+                self._start_recording_sounddevice(device_index)
+            else:
+                self._start_recording_pyaudio(device_index)
         except Exception:
             # Leave no half-open state behind: the next hotkey press must be
             # able to try again.
             self.is_recording = False
             raise
 
-        self.record_thread = threading.Thread(target=self._record_loop, daemon=True)
+    def _start_recording_pyaudio(self, device_index: Optional[int]) -> None:
+        # Create fresh PyAudio instance for each recording session
+        if self.audio is None:
+            self.audio = pyaudio.PyAudio()
+
+        self.stream = self.audio.open(
+            format=pyaudio.paInt16,
+            channels=self.channels,
+            rate=self.sample_rate,
+            input=True,
+            input_device_index=device_index,
+            frames_per_buffer=self.chunk_size
+        )
+
+        self.record_thread = threading.Thread(target=self._record_loop_pyaudio, daemon=True)
         self.record_thread.start()
 
-    def _record_loop(self) -> None:
+    def _record_loop_pyaudio(self) -> None:
         """Recording loop that runs in a separate thread."""
         while self.is_recording and self.stream:
             try:
                 data = self.stream.read(self.chunk_size, exception_on_overflow=False)
                 self.frames.append(data)
-
-                # Calculate audio level for visualization
                 if self.on_level_update:
-                    level = self._calculate_level(data)
-                    self.on_level_update(level)
-
+                    self.on_level_update(self._calculate_level(data))
             except Exception as e:
                 print(f"Recording error: {e}")
                 break
 
+    def _start_recording_sounddevice(self, device_index: Optional[int]) -> None:
+        # sounddevice drives this from PortAudio's own callback thread, so
+        # there is no record loop to start here (unlike the pyaudio path).
+        def callback(indata, _frames, _time_info, _status) -> None:
+            data = bytes(indata)
+            self.frames.append(data)
+            if self.on_level_update:
+                self.on_level_update(self._calculate_level(data))
+
+        self.stream = sounddevice.RawInputStream(
+            samplerate=self.sample_rate,
+            channels=self.channels,
+            dtype="int16",
+            blocksize=self.chunk_size,
+            device=device_index,
+            callback=callback,
+        )
+        self.stream.start()
+
     def _calculate_level(self, data: bytes) -> float:
         """Calculate audio level from raw data (0.0-1.0)."""
-        import struct
-
-        # Unpack 16-bit audio samples
         count = len(data) // 2
+        if count == 0:
+            return 0.0
         shorts = struct.unpack(f"{count}h", data)
 
         # Calculate RMS
@@ -164,8 +210,7 @@ class AudioRecorder:
 
         # Normalize to 0.0-1.0 (max 16-bit value is 32768)
         # Use 15x amplification for better visualization of typical speech levels
-        level = min(1.0, rms / 32768.0 * 15)
-        return level
+        return min(1.0, rms / 32768.0 * 15)
 
     def stop_recording(self) -> Optional[str]:
         """
@@ -179,18 +224,25 @@ class AudioRecorder:
 
         self.is_recording = False
 
-        if self.record_thread:
-            self.record_thread.join(timeout=1.0)
-
-        if self.stream:
-            self.stream.stop_stream()
-            self.stream.close()
-            self.stream = None
+        if _IS_DARWIN:
+            if self.stream:
+                try:
+                    self.stream.stop()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+        else:
+            if self.record_thread:
+                self.record_thread.join(timeout=1.0)
+            if self.stream:
+                self.stream.stop_stream()
+                self.stream.close()
+                self.stream = None
 
         raw = b''.join(self.frames)
         self.last_seconds = len(raw) / 2 / max(1, self.channels) / self.sample_rate
         try:
-            from array import array
             samples = array('h', raw[:len(raw) - len(raw) % 2])
             self.last_peak = (max(max(samples), -min(samples)) / 32768.0
                               if samples else 0.0)
@@ -204,7 +256,8 @@ class AudioRecorder:
                 self.audio = None
             return None
 
-        # Get sample width before terminating PyAudio
+        # Get sample width before terminating PyAudio (always 2 bytes for
+        # int16 on the sounddevice path, since self.audio stays None there)
         sample_width = self.audio.get_sample_size(pyaudio.paInt16) if self.audio else 2
 
         # Save to temporary WAV file
@@ -213,7 +266,7 @@ class AudioRecorder:
             wf.setnchannels(self.channels)
             wf.setsampwidth(sample_width)
             wf.setframerate(self.sample_rate)
-            wf.writeframes(b''.join(self.frames))
+            wf.writeframes(raw)
 
         # Terminate PyAudio so next recording gets fresh instance
         if self.audio:
@@ -225,10 +278,19 @@ class AudioRecorder:
     def cleanup(self) -> None:
         """Clean up audio resources."""
         self.is_recording = False
-        if self.stream:
-            self.stream.stop_stream()
-            self.stream.close()
-            self.stream = None
+        if _IS_DARWIN:
+            if self.stream:
+                try:
+                    self.stream.stop()
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None
+        else:
+            if self.stream:
+                self.stream.stop_stream()
+                self.stream.close()
+                self.stream = None
         if self.audio:
             self.audio.terminate()
             self.audio = None

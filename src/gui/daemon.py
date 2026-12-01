@@ -35,7 +35,25 @@ from .. import autostart
 
 
 def _foreground_window() -> tuple:
-    """(hwnd, title, class_name) of the window that owns keyboard focus."""
+    """(hwnd, title, class_name) of the window that owns keyboard focus.
+
+    No hwnd concept on a Mac, so the first slot stays None there (which
+    already turns off the verify-window/continuation-join checks that key
+    off it -- fine for this slice). The app name is best-effort through
+    osascript so the terminal-paste-key check still has something to look
+    at; any failure there still returns the empty tuple, never raises.
+    """
+    if sys.platform == "darwin":
+        try:
+            name = subprocess.run(
+                ["osascript", "-e",
+                 'tell application "System Events" to get name of first '
+                 'application process whose frontmost is true'],
+                capture_output=True, text=True, timeout=1,
+            ).stdout.strip()
+            return (None, name, name)
+        except Exception:
+            return (None, "", "")
     if os.name != "nt":
         return (None, "", "")
     try:
@@ -337,19 +355,23 @@ class DictateDaemon:
 
             t_refine = 0.0
             final_text = transcript
-            if refine_requested or self.config.get("paste_mode", "raw") == "refined":
+            paste_mode = self.config.get("paste_mode", "raw")
+            if refine_requested or paste_mode in ("refined", "both"):
                 self.root.after(0, self.overlay.show_refining)
                 t0 = time.time()
-                refined = self.app.refine_text(transcript, style="clean")
+                style = "markdown" if paste_mode == "both" else "clean"
+                refined = self.app.refine_text(transcript, style=style)
                 if not refined:
                     # One retry: LM Studio JIT loads occasionally fail with a
                     # transient error and succeed immediately after.
                     print("[Daemon] Refine returned nothing; retrying once...")
-                    refined = self.app.refine_text(transcript, style="clean")
+                    refined = self.app.refine_text(transcript, style=style)
                 t_refine = time.time() - t0
                 # Refine is best-effort: if the backend is unreachable, still
                 # paste the raw transcript rather than losing the dictation.
                 final_text = refined or transcript
+                if refined and paste_mode == "both":
+                    final_text = f"## Refined\n\n{refined}\n\n## Raw transcript\n\n{transcript}\n\n"
                 if not refined:
                     append_entry("refine failed",
                                  "LLM returned no output; raw transcript pasted")
@@ -375,7 +397,7 @@ class DictateDaemon:
             # this dictation continues the previous one, so repair the seam.
             backspaces, paste_text = 0, final_text
             lp = self._last_paste
-            if (self.config.get("continuation_join", True)
+            if (paste_mode != "both" and self.config.get("continuation_join", True)
                     and lp and target_hwnd is not None
                     and lp["hwnd"] == target_hwnd):
                 backspaces, paste_text = join_continuation(
@@ -394,7 +416,10 @@ class DictateDaemon:
             self._paste(backspaces, combo)
             # Only the tail matters for the next seam, so remembering just
             # this chunk is enough.
-            self._last_paste = {"hwnd": now_hwnd, "text": paste_text}
+            if paste_mode == "both":
+                self._last_paste = None
+            else:
+                self._last_paste = {"hwnd": now_hwnd, "text": paste_text}
 
             self._cue("pasted")
             self.root.after(0, lambda: self.overlay.show_pasted(paste_text))
@@ -405,9 +430,16 @@ class DictateDaemon:
 
     # Names accepted in paste-combo config strings ("ctrl+shift+v",
     # "shift+insert", ...); anything else is sent as a literal character.
+    # getattr with a skip: the Mac pynput backend has no Insert key, and
+    # Mac paste combos never need one (cmd+v covers every window there).
     _COMBO_KEYS = {
-        "ctrl": Key.ctrl, "shift": Key.shift, "alt": Key.alt,
-        "cmd": Key.cmd, "insert": Key.insert,
+        name: key for name, key in (
+            ("ctrl", getattr(Key, "ctrl", None)),
+            ("shift", getattr(Key, "shift", None)),
+            ("alt", getattr(Key, "alt", None)),
+            ("cmd", getattr(Key, "cmd", None)),
+            ("insert", getattr(Key, "insert", None)),
+        ) if key is not None
     }
 
     def _paste_combo_for(self, title: str, cls: str) -> str:

@@ -2,7 +2,10 @@
 # Voice-to-Text Tool for Claude Code
 
 # Core audio
-pyaudio>=0.2.13
+pyaudio>=0.2.13; sys_platform == "win32"
+# The Mac has no ready pyaudio wheel and no brew/compiler for one;
+# sounddevice bundles its own PortAudio, no build tools needed.
+sounddevice>=0.4.6; sys_platform == "darwin"
 
 # Keyboard hotkeys (cross-platform, no root required on macOS)
 pynput>=1.7.6
@@ -16,6 +19,10 @@ pyperclip>=1.8.2
 # System tray icon
 pystray>=0.19.5
 Pillow>=10.0.0
+# AppKit bindings -- on a Mac the tray icon must share Tk's own
+# NSApplication instance (see src/gui/tray.py) instead of starting its own
+# run loop on a thread, which crashed the Mac build outright.
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
 
 # HTTP requests for LLM APIs
 requests>=2.31.0

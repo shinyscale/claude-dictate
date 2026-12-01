@@ -75,12 +75,16 @@ To have it start every time you sign in, right-click the tray icon and tick
 | End with "refine this" | That one dictation is cleaned up by the local model first |
 | Say "question mark" / "exclamation point" | `?` / `!` |
 | Tray menu: Paste raw transcript / Refine, then paste | Sets what happens by default |
+| Tray menu: Paste raw and refined | Pastes the refined Markdown first, followed by the raw transcript |
 | Tray menu: Show Claude Dictate | Opens the editor window, with history and settings |
 | Tray menu: Start when I sign in | Turns starting with Windows on or off |
 | Tray menu: Open log | Opens the log file, for when something goes wrong |
 
 The editor window (`run_windows.bat --gui`) can also record, refine in
 several styles, and save as Markdown, a PRD, or a Claude Code prompt.
+Check **Auto-refine after dictation** in the editor to update the refined draft
+after each recording. Leave it unchecked to collect several recordings before
+clicking **Refine with LLM** and saving the draft as Markdown.
 
 ## Check-up
 

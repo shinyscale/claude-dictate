@@ -21,6 +21,14 @@ from .history import append_entry as history_append
 import pyperclip
 
 
+def _key_variants(*names) -> set:
+    """pynput's Key enum is backend-specific -- the Mac backend has no
+    ctrl_l/shift_l/alt_l/cmd_l (no left/right split for those) and no
+    Insert key at all. getattr with a skip keeps this working on whichever
+    subset the running platform's backend actually defines."""
+    return {k for k in (getattr(keyboard.Key, n, None) for n in names) if k is not None}
+
+
 class HotkeyListener:
     """
     Cross-platform hotkey listener using pynput.
@@ -29,13 +37,13 @@ class HotkeyListener:
 
     # Key name mappings for pynput
     KEY_MAP = {
-        "ctrl": {keyboard.Key.ctrl, keyboard.Key.ctrl_l, keyboard.Key.ctrl_r},
-        "shift": {keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r},
-        "alt": {keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r},
-        "cmd": {keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r},
-        "space": {keyboard.Key.space},
-        "enter": {keyboard.Key.enter},
-        "tab": {keyboard.Key.tab},
+        "ctrl": _key_variants("ctrl", "ctrl_l", "ctrl_r"),
+        "shift": _key_variants("shift", "shift_l", "shift_r"),
+        "alt": _key_variants("alt", "alt_l", "alt_r"),
+        "cmd": _key_variants("cmd", "cmd_l", "cmd_r"),
+        "space": _key_variants("space"),
+        "enter": _key_variants("enter"),
+        "tab": _key_variants("tab"),
     }
 
     def __init__(
